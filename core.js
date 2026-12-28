@@ -29,20 +29,48 @@ export class IDBAdapter {
   replace(rs) { return this.tx('readwrite', s => { s.clear(); rs.forEach(r => s.put(r)); }); }
 }
 /* Implement push/pull in a subclass to add cloud sync later */
-export class CloudSyncProvider { async push(_records) {} async pull(_since) { return []; } }
+export class CloudSyncProvider { isReady() { return false; }
+  async push(_records) { throw Error('غير مربوط'); } async pull(_since) { throw Error('غير مربوط'); } }
+/* Google Drive contract for the Super Admin account. Subclass with OAuth + Drive API and override isReady/push/pull. */
+export class DriveSyncAdapter extends CloudSyncProvider {
+  folder = 'Energy GYM/sync'; files = { full:'energy-gym-full.json', customers:'energy-gym-customers.json' };
+}
 
 export class SyncEngine {
   constructor(store, provider = new CloudSyncProvider()) { this.store = store; this.provider = provider; }
-  async export() { return { app:'gym-pwa', schemaVersion:SCHEMA, exportedAt:new Date().toISOString(), records:await this.store.getAll() }; }
+  async export() { return { app:'energy-gym', schemaVersion:SCHEMA, exportedAt:new Date().toISOString(), records:await this.store.getAll() }; }
   async import(file, mode) {
-    if (file?.app !== 'gym-pwa' || file.schemaVersion !== SCHEMA) throw Error('ملف غير متوافق (schemaVersion)');
+    if (!['energy-gym','gym-pwa'].includes(file?.app) || file.schemaVersion !== SCHEMA) throw Error('ملف غير متوافق (schemaVersion)');
     const rs = file.records;
     if (!Array.isArray(rs) || !rs.every(r => r?.id && r.type && typeof r.updatedAt === 'number') || !rs.some(r => r.id === 'admin' && r.hash))
       throw Error('الملف تالف أو ناقص');
     if (mode === 'replace') { await this.store.replace(rs); return rs.length; }
-    const local = new Map((await this.store.getAll()).map(r => [r.id, r]));
-    const win = rs.filter(r => !local.has(r.id) || r.updatedAt > local.get(r.id).updatedAt);
-    await this.store.put(win); return win.length;
+    return this.merge(rs);
+  }
+  /* newest updatedAt wins; if both sides changed since the last sync, both copies are logged */
+  async merge(rs) {
+    const local = new Map((await this.store.getAll()).map(r => [r.id, r])), out = [];
+    let n = 0;
+    for (const r of rs) {
+      const l = local.get(r.id);
+      if (!l) { out.push(r); n++; continue; }
+      if (l.type !== r.type) throw Error('تعارض في نوع السجل: ' + r.id);
+      if (l.updatedAt === r.updatedAt) continue;
+      const dirty = l.syncStatus ? l.syncStatus !== 'synced' : l.updatedAt > 0;
+      const conflict = dirty && r.updatedAt !== l.syncedAt && r.type !== 'audit';
+      const winner = r.updatedAt > l.updatedAt ? r : l;
+      if (conflict) out.push({ id:`cf-${r.id}-${l.updatedAt}-${r.updatedAt}`, type:'conflict', recordId:r.id, local:l, remote:r, updatedAt:Date.now(), syncStatus:'pending' });
+      if (winner === r || conflict) { out.push({ ...winner, syncStatus:conflict ? 'conflict' : winner.syncStatus }); n++; }
+    }
+    await this.store.put(out); return n;
+  }
+  async syncNow() {
+    if (!this.provider.isReady()) throw Error('المزامنة السحابية غير مربوطة بعد');
+    await this.merge(await this.provider.pull(0));
+    const send = (await this.store.getAll()).filter(r => r.syncStatus !== 'synced' && r.syncStatus !== 'conflict' && r.updatedAt > 0);
+    await this.provider.push(send);
+    await this.store.put(send.map(r => ({ ...r, syncStatus:'synced', syncedAt:r.updatedAt })));
+    return send.length;
   }
 }
 
@@ -61,10 +89,11 @@ const RULE = { branch:'branches.manage', shift:'branches.manage', system:'plans.
 
 export class Gym {
   user = null; data = new Map();
-  constructor(store) { this.store = store; this.sync = new SyncEngine(store); }
+  constructor(store) { this.store = store; this.drive = new DriveSyncAdapter(); this.sync = new SyncEngine(store, this.drive); }
   async load() {
     this.data = new Map((await this.store.getAll()).map(r => [r.id, r]));
     if (!this.data.size) await this.seed();
+    if (!this.data.has('settings')) { const s = { id:'settings', type:'settings', gymName:'Energy GYM', driveAccount:'', updatedAt:0 }; await this.store.put([s]); this.data.set(s.id, s); }
   }
   async seed() { /* fixed ids and updatedAt 0, so imported data always wins a merge */
     const s = [], add = (type, id, o) => s.push({ id, type, updatedAt:0, ...o });
@@ -89,7 +118,7 @@ export class Gym {
     const now = Date.now();
     const log = { id:uid(), type:'audit', updatedAt:now, by:this.user?.username, action,
       detail:recs.map(r => `${r.type}: ${r.name || r.reason || r.id}`).join('، ') };
-    const all = [...recs.map(r => ({ ...r, id:r.id || uid(), createdAt:r.createdAt || now, updatedAt:now })), log];
+    const all = [...recs.map(r => ({ ...r, id:r.id || uid(), createdAt:r.createdAt || now, updatedAt:now, syncStatus:'pending' })), { ...log, syncStatus:'pending', branchRef:recs[0].type === 'branch' ? recs[0].id : recs[0].branchId }];
     await this.store.put(all); all.forEach(r => this.data.set(r.id, r)); return all[0];
   }
   async login(username, pw) {
@@ -99,7 +128,9 @@ export class Gym {
   }
   async save(type, obj, password) {
     const old = obj.id && this.get(obj.id);
+    if (old && old.type !== type) throw Error('نوع السجل لا يطابق');
     const rec = { ...old, ...obj, type };
+    let action = `${old ? 'تعديل' : 'إضافة'} ${type}`;
     if (type === 'user') {
       this.need('super');
       if (this.list('user').some(u => u.username === rec.username && u.id !== rec.id)) throw Error('اسم المستخدم مستخدم');
@@ -107,17 +138,24 @@ export class Gym {
       if (password) { if (password.length < 8) throw Error('كلمة المرور 8 أحرف على الأقل'); Object.assign(rec, await hashPw(password), { mustChange:false }); }
       else if (!old) throw Error('أدخل كلمة مرور');
     } else if (type === 'product') this.need('super');
+    else if (type === 'settings') { this.need('super'); rec.id = 'settings'; if (!rec.gymName?.trim()) throw Error('اسم الجيم مطلوب'); }
+    else if (type === 'branch') {
+      old ? this.need('branches.manage', rec.id) : this.need('super');
+      if (!rec.name?.trim()) throw Error('اسم الفرع مطلوب');
+      if (old && old.name !== rec.name) action = `تغيير اسم فرع من «${old.name}» إلى «${rec.name}»`;
+    }
     else if (type === 'player') { this.need(old ? 'players.edit' : 'players.add', rec.branchId); if (old) this.need('players.edit', old.branchId); }
-    else if (RULE[type]) this.need(RULE[type], rec.branchId);
+    else if (RULE[type]) { this.need(RULE[type], rec.branchId); if (old) this.need(RULE[type], old.branchId); }
     else throw Error('نوع غير مسموح');
-    const out = await this.write(`${old ? 'تعديل' : 'إضافة'} ${type}`, rec);
+    const out = await this.write(action, rec);
     if (out.id === this.user.id) this.user = out;
     return out;
   }
   async remove(id) {
     const r = this.get(id);
     if (id === 'admin') throw Error('لا يمكن حذف الحساب الرئيسي');
-    if (r.type === 'player') this.need('players.del', r.branchId);
+    if (r.type === 'branch') this.need('super');
+    else if (r.type === 'player') this.need('players.del', r.branchId);
     else if (RULE[r.type]) this.need(RULE[r.type], r.branchId);
     else this.need('super');
     if (r.type === 'branch' && [...this.data.values()].some(x => !x.deleted && x.branchId === id)) throw Error('الفرع مرتبط ببيانات: عطّله بدل الحذف');
@@ -164,6 +202,7 @@ export class Gym {
   }
   async count(productId, branchId, actual, reason, countId) {
     const old = countId && this.get(countId);
+    if (countId) { if (old?.type !== 'count') throw Error('سجل جرد غير صالح'); ({ productId, branchId } = old); }
     this.need(old ? 'count.edit' : 'count.do', branchId);
     if (!(actual >= 0)) throw Error('العدد الفعلي غير صالح');
     const p = this.get(productId), theory = old ? old.theory : this.stock(productId, branchId), diff = actual - theory;
@@ -172,6 +211,44 @@ export class Gym {
     await this.write(old ? 'تعديل جرد' : 'جرد',
       { ...old, id, type:'count', name:p.name, productId, branchId, theory, actual, diff, reason, date:old?.date || today() },
       { id:'adj-' + id, type:'move', name:'تسوية جرد', productId, branchId, qty:diff, date:old?.date || today() });
+  }
+  async syncNow() { this.need('super'); const n = await this.sync.syncNow(); await this.load(); return n; }
+  async exportAll() { this.need('super'); return this.sync.export(); }
+  async importData(file, mode) {
+    this.need('super');
+    const n = await this.sync.import(file, mode); await this.load();
+    await this.write(`استيراد (${mode}) ${n} سجل`, { ...this.get('settings') }); this.user = null; return n;
+  }
+  customerData() {
+    this.need('super');
+    const b = id => this.get(id)?.name ?? '', iso = t => new Date(t || 0).toISOString();
+    const subs = this.list('sub'), ids = new Set(this.list('player').map(p => p.id));
+    const tables = {
+      customers: this.list('player').map(p => { const mine = subs.filter(s => s.playerId === p.id); return {
+        customer_id:p.id, name:p.name, phone:p.phone || '', gender:p.gender, birth_date:p.birth || '', branch_id:p.branchId, branch_name:b(p.branchId), notes:p.notes || '',
+        total_paid:mine.reduce((a, s) => a + this.paid(s.id), 0), total_due:mine.reduce((a, s) => a + this.due(s), 0), updated_at:iso(p.updatedAt) }; }),
+      subscriptions: subs.filter(s => ids.has(s.playerId)).map(s => ({ subscription_id:s.id, customer_id:s.playerId, plan:s.name, branch_name:b(s.branchId), start_date:s.start, end_date:s.end,
+        sessions_total:s.sessions, sessions_used:this.used(s.id), price:s.price, paid:this.paid(s.id), due:this.due(s), due_date:s.dueDate, updated_at:iso(s.updatedAt) })),
+      payments: this.list('payment').filter(p => p.subId).map(p => ({ payment_id:p.id, subscription_id:p.subId, date:p.date, amount:p.amount, kind:p.kind, branch_name:b(p.branchId) })),
+      attendance: this.list('attend').map(a => ({ attendance_id:a.id, subscription_id:a.subId, date:a.date, branch_name:b(a.branchId) })),
+    };
+    return { template:'energy-gym-customers', schemaVersion:SCHEMA, exportedAt:new Date().toISOString(), updatedAt:iso(Math.max(0, ...this.list('player').map(p => p.updatedAt))),
+      readme:'Join customers.customer_id = subscriptions.customer_id; subscriptions.subscription_id = payments.subscription_id = attendance.subscription_id. Import updates customers only.',
+      fieldMapping:{ customer_id:'id', name:'name', phone:'phone', gender:'gender (m|f)', birth_date:'birth', branch_id:'branchId', notes:'notes', updated_at:'updatedAt (ISO 8601)' },
+      example:{ customer_id:'c-001', name:'أحمد', phone:'01000000000', gender:'m', birth_date:'2000-01-31', branch_id:'br1', notes:'', updated_at:'2026-01-01T00:00:00.000Z' }, tables };
+  }
+  /* all rows are validated before anything is written */
+  async importCustomers(file) {
+    this.need('super');
+    if (file?.template !== 'energy-gym-customers' || file.schemaVersion !== SCHEMA || !Array.isArray(file.tables?.customers)) throw Error('قالب غير متوافق');
+    const recs = [];
+    for (const c of file.tables.customers) {
+      const old = this.get(c.customer_id), at = Date.parse(c.updated_at);
+      if (!c.customer_id || !c.name || !['m','f'].includes(c.gender) || this.get(c.branch_id)?.type !== 'branch' || !Number.isFinite(at) || (old && old.type !== 'player')) throw Error('صف غير صالح: ' + (c.name || c.customer_id));
+      if (!old || at > old.updatedAt) recs.push({ ...old, id:c.customer_id, type:'player', name:c.name, phone:String(c.phone ?? ''), gender:c.gender, birth:c.birth_date || '', branchId:c.branch_id, notes:c.notes || '' });
+    }
+    if (recs.length) await this.write('استيراد عملاء', ...recs);
+    return recs.length;
   }
   report(from, to, branchId) {
     this.need('reports', branchId);

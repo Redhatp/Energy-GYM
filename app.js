@@ -48,17 +48,28 @@ function profile(p) {
     ${table(['التاريخ','العملية','المبلغ'], [...gym.list('payment').filter(x => x.subId === s.id).map(x => [x.date, x.kind, x.amount]), ...gym.list('attend').filter(x => x.subId === s.id).map(x => [x.date, 'حضور', ''])])}</section>`).join('') + '<form method="dialog"><button>إغلاق</button></form>';
   d.showModal();
 }
-const csv = rows => { const cell = v => `"${String(v).replace(/^[=+@\t\r]|^-(?!\d)/, "'$&").replace(/"/g, '""')}"`;
-  download('report.csv', '\ufeffsep=,\r\n' + rows.map(r => r.map(cell).join(',')).join('\r\n'), 'text/csv;charset=utf-8'); };
+const csv = (rows, name = 'report') => { const cell = v => { const s = String(v ?? '');
+    if (/^0\d+$/.test(s)) return `="${s}"`; /* keeps phone leading zero in Excel */
+    return `"${s.replace(/^[=+@\t\r]|^-(?!\d)/, "'$&").replace(/"/g, '""')}"`; };
+  download(`energy-gym-${name}-${today()}.csv`, '\ufeff' + rows.map(r => r.map(cell).join(',')).join('\r\n'), 'text/csv;charset=utf-8'); };
 function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); }
 let range = { from:today(), to:today() };
+const json = (name, data) => download(`energy-gym-${name}-${today()}.json`, JSON.stringify(data, null, 1), 'application/json');
+const pick = fn => { const i = document.createElement('input'); i.type = 'file'; i.accept = '.json'; i.onchange = () => run(async () => fn(JSON.parse(await i.files[0].text()))); i.click(); };
+let q = { text:'', branch:'', status:'' };
+function playerTable() {
+  const subs = gym.list('sub'), due = p => subs.filter(s => s.playerId === p.id).reduce((a, s) => a + gym.due(s), 0);
+  const live = p => subs.some(s => s.playerId === p.id && s.end >= today() && gym.used(s.id) < s.sessions);
+  const rows = gym.list('player').filter(p => gym.can('players.view', p.branchId) && `${p.name} ${p.phone || ''}`.includes(q.text) && (!q.branch || p.branchId === q.branch)
+    && (!q.status || (q.status === 'debt' ? due(p) > 0 : q.status === 'live' ? live(p) : !live(p))));
+  return table(['الاسم','الموبايل','الفرع','المستحق',''], rows.map(p => [p.name, p.phone, nameOf(p.branchId), due(p),
+    H(btn('الملف', () => profile(p)) + btn('اشتراك', () => subscribe(p), gym.can('players.add', p.branchId)) + btn('تعديل', () => edit('player', playerF(), p), gym.can('players.edit', p.branchId)) + btn('حذف', del(p.id), gym.can('players.del', p.branchId)))]));
+}
 const back = n => { const d = new Date(); d.setDate(d.getDate() - n); return today(d); };
 
 const TABS = {
-  players: ['اللاعبون', () => gym.can('players.view'), () => `<h2>اللاعبون</h2>${btn('لاعب جديد', () => edit('player', playerF()), gym.can('players.add'))}` +
-    table(['الاسم','الموبايل','الفرع','المستحق',''], gym.list('player').filter(p => gym.can('players.view', p.branchId)).map(p => [p.name, p.phone, nameOf(p.branchId),
-      gym.list('sub').filter(s => s.playerId === p.id).reduce((a, s) => a + gym.due(s), 0),
-      H(btn('الملف', () => profile(p)) + btn('اشتراك', () => subscribe(p), gym.can('players.add', p.branchId)) + btn('تعديل', () => edit('player', playerF(), p), gym.can('players.edit', p.branchId)) + btn('حذف', del(p.id), gym.can('players.del', p.branchId)))]))],
+  players: ['اللاعبون', () => gym.can('players.view'), () => `<h2>قاعدة العملاء</h2>${btn('لاعب جديد', () => edit('player', playerF()), gym.can('players.add'))}
+    <div class="filters"><input id="qt" type="search" placeholder="بحث بالاسم أو الموبايل" value="${esc(q.text)}">${[['branch', [['','كل الفروع'], ...opts('branch')]], ['status', [['','كل الحالات'],['live','اشتراك ساري'],['ended','بدون اشتراك ساري'],['debt','عليه مستحقات']]]].map(([k, o]) => `<select data-q="${k}" aria-label="${k}">${o.map(([v, n]) => `<option value="${esc(v)}" ${q[k] === v ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>`).join('')}</div><div id="rows">${playerTable()}</div>`],
   plans: ['الأنظمة', () => gym.can('plans.manage'), () =>
     crud('الأنظمة', 'system', () => [['name','الاسم'],['gender','الفئة','select',[['any','الجميع'],['m','رجال'],['f','سيدات']]],['branches','الفروع','multi',opts('branch')]], [['النظام', r => r.name], ['الفروع', r => r.branches.map(nameOf).join('، ')]], true) +
     crud('الاشتراكات والبرامج', 'plan', () => [['name','الاسم'],['systemId','النظام','select',opts('system')],['days','المدة بالأيام','number'],['sessions','عدد الحصص','number'],['price','السعر','number']], [['الباقة', r => r.name], ['أيام', r => r.days], ['حصص', r => r.sessions], ['السعر', r => r.price]], true)],
@@ -89,18 +100,23 @@ const TABS = {
       { active:true, reset:!u.id, role:'استقبال', ...u }, ({ password, reset, ...o }) => gym.save('user', { ...u, ...o, perms:reset ? ROLES[o.role] || [] : o.perms }, password));
     return `<h2>الحسابات</h2>${btn('حساب جديد', () => open())}` + table(['الاسم','المستخدم','الدور',''], gym.list('user').map(u => [u.name, u.username, u.role, H(btn('تعديل', () => open(u)) + btn('حذف', del(u.id), u.id !== 'admin'))]));
   }],
-  audit: ['السجل', () => gym.can('audit'), () => '<h2>سجل التدقيق</h2>' + table(['الوقت','المستخدم','العملية','التفاصيل'], gym.list('audit').sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 300).map(a => [new Date(a.updatedAt).toLocaleString('ar-EG'), a.by, a.action, a.detail]))],
-  backup: ['النسخ', () => gym.user.role === 'super', () => {
-    const imp = mode => () => { const i = document.createElement('input'); i.type = 'file'; i.accept = '.json';
-      i.onchange = () => run(async () => { if (!confirm(mode === 'replace' ? 'سيتم استبدال كل البيانات. متأكد؟' : 'دمج الملف؟')) return;
-        const n = await gym.sync.import(JSON.parse(await i.files[0].text()), mode); await gym.load();
-        await gym.write(`استيراد (${mode}) ${n} سجل`); gym.user = null; toast('تم الاستيراد، سجل الدخول من جديد'); }); i.click(); };
-    return `<h2>النسخ والمزامنة</h2><p>الملف يحتوي كل البيانات وبصمات كلمات المرور. احفظه في مكان آمن.</p>${btn('تصدير JSON', () => run(async () => download(`gym-${today()}.json`, JSON.stringify(await gym.sync.export()), 'application/json')))}${btn('استيراد: دمج', imp('merge'))}${btn('استيراد: استبدال كامل', imp('replace'))}`;
+  audit: ['السجل', () => gym.can('audit'), () => '<h2>سجل التدقيق</h2>' + table(['الوقت','المستخدم','العملية','الفرع','التفاصيل'], gym.list('audit').sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 300).map(a => [new Date(a.updatedAt).toLocaleString('ar-EG'), a.by, a.action, nameOf(a.branchRef), a.detail]))],
+  backup: ['الإعدادات', () => gym.user.role === 'super', () => {
+    const st = gym.get('settings'), all = [...gym.data.values()], n = k => all.filter(r => r.syncStatus === k).length;
+    const full = name => () => run(async () => json(name, await gym.exportAll()));
+    const imp = mode => () => confirm(mode === 'replace' ? 'سيتم استبدال كل البيانات. متأكد؟' : 'دمج الملف؟') && pick(async f => { await gym.importData(f, mode); toast('تم الاستيراد، سجل الدخول من جديد'); });
+    const table1 = key => () => { const r = gym.customerData().tables[key]; r.length ? csv([Object.keys(r[0]), ...r.map(Object.values)], key) : toast('لا توجد بيانات'); };
+    return `<h2>إعدادات الجيم</h2>${btn('تغيير اسم الجيم وحساب Drive', () => form('الإعدادات', [['gymName','اسم الجيم'],['driveAccount','بريد حساب Google للمدير العام','email']], st, o => gym.save('settings', { ...st, ...o })))}
+    <h2>قاعدة العملاء</h2>${btn('Excel: العملاء', table1('customers'))}${btn('Excel: الاشتراكات', table1('subscriptions'))}${btn('Excel: المدفوعات', table1('payments'))}${btn('Excel: الحضور', table1('attendance'))}${btn('قالب الربط JSON', () => json('customers', gym.customerData()))}${btn('استيراد عملاء من القالب', () => pick(async f => toast(`تم تحديث ${await gym.importCustomers(f)} عميل`)))}
+    <h2>النسخ الاحتياطي</h2><p>النسخة الكاملة تحتوي بصمات كلمات المرور. احفظها في مكان خاص.</p>${btn('تصدير كامل JSON', full('full'))}${btn('استيراد: دمج', imp('merge'))}${btn('استيراد: استبدال كامل', imp('replace'))}
+    <h2>المزامنة السحابية (قريباً / جاهز للربط)</h2><p>الحالة: ${gym.drive.isReady() ? 'مربوط' : 'غير مربوط'}<br>حساب المدير العام (مُدخل يدوياً): ${esc(st.driveAccount || 'لم يحدد')}<br>المجلد: ${gym.drive.folder}<br>آخر مزامنة: لم تتم<br>pending: ${n('pending')}، synced: ${n('synced')}، conflict: ${n('conflict')}</p>${btn('اختبار الربط', () => run(() => gym.syncNow()))}${btn('تصدير حزمة المزامنة', full('sync'))}
+    ${table(['السجل','النوع','وقت التعارض'], gym.list('conflict').map(c => [c.local.name || c.recordId, c.local.type, new Date(c.updatedAt).toLocaleString('ar-EG')]))}`;
   }],
 };
 function render() {
   acts = [];
   const u = gym.user, main = $('main'), nav = $('nav');
+  document.title = $('header').textContent = gym.get('settings').gymName;
   if (!u || u.mustChange) {
     nav.innerHTML = '';
     main.innerHTML = `<form id="login"><h2>${u ? 'غيّر كلمة المرور الافتراضية' : 'تسجيل الدخول'}</h2>${u ? '' : '<label>المستخدم<input name="u" autocomplete="username" required></label>'}<label>${u ? 'كلمة المرور الجديدة' : 'كلمة المرور'}<input name="p" type="password" required></label><button class="main">${u ? 'حفظ' : 'دخول'}</button></form>`;
@@ -112,6 +128,7 @@ function render() {
   nav.innerHTML = open.map(([k, t]) => btn(t[0], () => { tab = k; render(); }).replace('<button', `<button ${k === tab ? 'aria-current="page"' : ''}`)).join('') + btn('خروج', () => { gym.user = null; render(); });
   main.innerHTML = tab ? TABS[tab][2]() : '<p>لا توجد صلاحيات لهذا الحساب.</p>';
 }
+document.addEventListener('input', e => { if (e.target.id === 'qt') q.text = e.target.value; else if (e.target.dataset?.q) q[e.target.dataset.q] = e.target.value; else return; acts = acts.slice(); $('#rows').innerHTML = playerTable(); });
 document.addEventListener('click', e => { const a = e.target.dataset?.a; if (a !== undefined) acts[a](); });
 await gym.load(); render();
 navigator.storage?.persist?.();

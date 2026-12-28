@@ -2,13 +2,14 @@
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#14332b"><meta name="apple-mobile-web-app-capable" content="yes">
-<title>إدارة الأندية</title>
+<title>Energy GYM</title>
+<meta name="apple-mobile-web-app-title" content="Energy GYM">
 <link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-192.png">
 <style>
 :root{--bg:#f3f5f4;--card:#fff;--ink:#17211e;--line:#cdd6d2;--brand:#14332b;--hi:#d9f24b;color-scheme:light}
 @media(prefers-color-scheme:dark){:root{--bg:#0f1715;--card:#18231f;--ink:#e8efec;--line:#33443e;color-scheme:dark}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,Tahoma,sans-serif}
-nav{display:flex;overflow-x:auto;gap:4px;background:var(--brand);padding:calc(env(safe-area-inset-top) + 8px) 8px 8px;position:sticky;top:0}
+nav{display:flex;overflow-x:auto;gap:4px;background:var(--brand);padding:8px;position:sticky;top:0}
 nav:empty{display:none}nav button{color:#fff;background:none;border:0;white-space:nowrap}nav [aria-current]{background:var(--hi);color:var(--brand);font-weight:700}
 main{padding:16px 16px calc(env(safe-area-inset-bottom) + 24px);max-width:1100px;margin:auto}
 button,input,select{font:inherit;min-height:42px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);padding:4px 12px}
@@ -16,8 +17,9 @@ button{cursor:pointer;margin:2px}.main{background:var(--brand);color:#fff}
 label{display:block;margin:8px 0}label input,label select{display:block;width:100%}input[type=checkbox]{width:24px!important}
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;background:var(--card);margin:8px 0}th,td{border-bottom:1px solid var(--line);padding:8px;text-align:start;white-space:nowrap}
 dialog{width:min(560px,94vw);background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px}
+header{background:var(--brand);color:var(--hi);font-weight:800;font-size:1.3rem;padding:calc(env(safe-area-inset-top) + 8px) 16px 4px}.filters{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 #login{max-width:360px;margin:12vh auto}#err{color:#d33}
 #msg{position:fixed;bottom:calc(env(safe-area-inset-bottom) + 12px);inset-inline:12px;background:var(--hi);color:#14332b;padding:12px;border-radius:8px}
 </style></head>
-<body><nav></nav><main><noscript>فعّل JavaScript</noscript></main><dialog id="dlg"></dialog><div id="msg" role="status" hidden></div>
+<body><header>Energy GYM</header><nav></nav><main><noscript>فعّل JavaScript</noscript></main><dialog id="dlg"></dialog><div id="msg" role="status" hidden></div>
 <script type="module" src="app.js"></script></body></html>
