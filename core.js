@@ -31,10 +31,21 @@ export class IDBAdapter {
 /* Implement push/pull in a subclass to add cloud sync later */
 export class CloudSyncProvider { isReady() { return false; }
   async push(_records) { throw Error('غير مربوط'); } async pull(_since) { throw Error('غير مربوط'); } }
-/* Google Drive contract for the Super Admin account. Subclass with OAuth + Drive API and override isReady/push/pull. */
+/* Talks to google-script/Code.gs on the Super Admin's Drive */
 export class DriveSyncAdapter extends CloudSyncProvider {
-  folder = 'Energy GYM/sync'; files = { full:'energy-gym-full.json', customers:'energy-gym-customers.json' };
+  folder = 'Energy GYM'; url = globalThis.localStorage?.getItem('syncUrl') || ''; auth = null;
+  setUrl(u) { if (u && !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(u)) throw Error('رابط المزامنة غير صحيح'); this.url = u; globalThis.localStorage?.setItem('syncUrl', u); }
+  isReady() { return !!(this.url && this.auth); }
+  async call(body) {
+    const res = await (await fetch(this.url, { method:'POST', body:JSON.stringify({ ...this.auth, ...body }) })).json();
+    if (res.error) throw Error(res.error);
+    return res;
+  }
+  async pull() { return (await this.call({ op:'pull' })).records; }
+  async push(records) { return (await this.call({ op:'push', records })).rejected; }
 }
+export const CATEGORIES = ['رواتب','إيجار','مشتريات','كهرباء','إنترنت','مياه','نظافة','صيانة','أخرى'];
+export const category = e => e.category || (e.name?.startsWith('شراء') ? 'مشتريات' : 'أخرى');
 
 export class SyncEngine {
   constructor(store, provider = new CloudSyncProvider()) { this.store = store; this.provider = provider; }
@@ -67,10 +78,10 @@ export class SyncEngine {
   async syncNow() {
     if (!this.provider.isReady()) throw Error('المزامنة السحابية غير مربوطة بعد');
     await this.merge(await this.provider.pull(0));
-    const send = (await this.store.getAll()).filter(r => r.syncStatus !== 'synced' && r.syncStatus !== 'conflict' && r.updatedAt > 0);
-    await this.provider.push(send);
-    await this.store.put(send.map(r => ({ ...r, syncStatus:'synced', syncedAt:r.updatedAt })));
-    return send.length;
+    const send = (await this.store.getAll()).filter(r => r.syncStatus !== 'synced' && r.type !== 'conflict' && r.updatedAt > 0);
+    const rejected = await this.provider.push(send) || [];
+    await this.store.put(send.filter(r => !rejected.includes(r.id)).map(r => ({ ...r, syncStatus:'synced', syncedAt:r.updatedAt })));
+    return rejected.length;
   }
 }
 
@@ -119,9 +130,16 @@ export class Gym {
     const log = { id:uid(), type:'audit', updatedAt:now, by:this.user?.username, action,
       detail:recs.map(r => `${r.type}: ${r.name || r.reason || r.id}`).join('، ') };
     const all = [...recs.map(r => ({ ...r, id:r.id || uid(), createdAt:r.createdAt || now, updatedAt:now, syncStatus:'pending' })), { ...log, syncStatus:'pending', branchRef:recs[0].type === 'branch' ? recs[0].id : recs[0].branchId }];
-    await this.store.put(all); all.forEach(r => this.data.set(r.id, r)); return all[0];
+    await this.store.put(all); all.forEach(r => this.data.set(r.id, r)); this.onWrite?.(); return all[0];
   }
   async login(username, pw) {
+    const d = this.drive;
+    d.auth = null;
+    if (d.url) try {
+      const { salt, empty } = await d.call({ op:'salt', username });
+      if (!empty) { d.auth = { username, hash:(await hashPw(pw, salt)).hash }; await this.sync.merge(await d.pull()); await this.load(); }
+    } catch (e) { /* offline, or a password changed here and not uploaded yet: use the local account */
+      if (!(e instanceof TypeError) && this.list('user').find(x => x.username === username)?.syncStatus !== 'pending') throw e; d.auth = null; }
     const u = this.list('user').find(x => x.username === username);
     if (!u || u.active === false || (await hashPw(pw, u.salt)).hash !== u.hash) throw Error('بيانات الدخول غير صحيحة');
     return this.user = u;
@@ -195,9 +213,9 @@ export class Gym {
     const units = qty * (carton ? p.factor : 1);
     if (!(units > 0)) throw Error('كمية غير صالحة');
     if (kind === 'sale' && units > this.stock(productId, branchId)) throw Error('الرصيد لا يكفي');
-    const m = { type:'move', name:p.name, productId, branchId, qty:kind === 'sale' ? -units : units, date:today() };
+    const m = { type:'move', name:p.name, productId, branchId, qty:kind === 'sale' ? -units : units, date:today(), ...(kind === 'sale' && { buy:p.buy, sell:p.sell }) };
     const money = kind === 'sale' ? { type:'payment', branchId, amount:units * p.sell, date:m.date, kind:'مبيعات' }
-      : { type:'expense', branchId, amount:units * p.buy, date:m.date, name:'شراء ' + p.name };
+      : { type:'expense', branchId, amount:units * p.buy, date:m.date, name:'شراء ' + p.name, category:'مشتريات' };
     await this.write(kind === 'sale' ? 'بيع' : 'توريد', m, money);
   }
   async count(productId, branchId, actual, reason, countId) {
@@ -212,7 +230,19 @@ export class Gym {
       { ...old, id, type:'count', name:p.name, productId, branchId, theory, actual, diff, reason, date:old?.date || today() },
       { id:'adj-' + id, type:'move', name:'تسوية جرد', productId, branchId, qty:diff, date:old?.date || today() });
   }
-  async syncNow() { this.need('super'); const n = await this.sync.syncNow(); await this.load(); return n; }
+  async syncNow(setupKey) {
+    const u = this.user; if (!u) throw Error('سجل الدخول أولاً');
+    const key = 'auth:' + u.username, last = this.synced?.[key] || globalThis.localStorage?.getItem(key);
+    let n, used;
+    for (const hash of [u.hash, last].filter(Boolean)) {
+      this.drive.auth = { username:u.username, hash, setupKey }; used = hash;
+      try { n = await this.sync.syncNow(); break; } catch (e) { if (hash === last || !last || last === u.hash) throw e; }
+    }
+    if (used !== u.hash) { this.drive.auth = { username:u.username, hash:u.hash }; n = await this.sync.syncNow(); } /* password changed */
+    this.drive.auth = { username:u.username, hash:u.hash };
+    globalThis.localStorage?.setItem(key, u.hash); (this.synced ??= {})[key] = u.hash;
+    await this.load(); this.user = this.get(u.id); return n;
+  }
   async exportAll() { this.need('super'); return this.sync.export(); }
   async importData(file, mode) {
     this.need('super');
@@ -249,6 +279,18 @@ export class Gym {
     }
     if (recs.length) await this.write('استيراد عملاء', ...recs);
     return recs.length;
+  }
+  dashboard(from, to, branchId = '') {
+    this.need('reports', branchId); if (this.user.role !== 'super' && this.user.branchId && !branchId) throw Error('اختر فرعك');
+    const inR = r => r.date >= from && r.date <= to && (!branchId || r.branchId === branchId);
+    const sales = this.list('move').filter(m => inR(m) && m.qty < 0 && m.name !== 'تسوية جرد');
+    const products = this.list('product').map(p => { const mine = sales.filter(m => m.productId === p.id);
+      const qty = mine.reduce((a, m) => a - m.qty, 0), revenue = mine.reduce((a, m) => a - m.qty * (m.sell ?? p.sell), 0), cost = mine.reduce((a, m) => a - m.qty * (m.buy ?? p.buy), 0);
+      return { name:p.name, buy:p.buy, sell:p.sell, margin:p.sell - p.buy, pct:p.sell ? Math.round((p.sell - p.buy) / p.sell * 1000) / 10 : 0, qty, revenue, cost, profit:revenue - cost }; });
+    const expenses = Object.fromEntries(CATEGORIES.map(c => [c, this.list('expense').filter(e => inR(e) && category(e) === c).reduce((a, e) => a + e.amount, 0)]));
+    const income = this.list('payment').filter(inR).reduce((a, p) => a + p.amount, 0), spent = Object.values(expenses).reduce((a, b) => a + b, 0);
+    const cogs = products.reduce((a, p) => a + p.cost, 0);
+    return { products, expenses, income, spent, cogs, cash:income - spent, profit:income - cogs - (spent - expenses['مشتريات']) };
   }
   report(from, to, branchId) {
     this.need('reports', branchId);
